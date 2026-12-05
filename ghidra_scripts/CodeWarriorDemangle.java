@@ -171,6 +171,19 @@ public class CodeWarriorDemangle extends GhidraScript {
         if(t.kind!='p' || Set.of("f","d","r","v","x","Ux","Sx").contains(t.code)) return -1;
         int size=datatype(t).getLength(); return size>0 && size<=4 ? 1 : -1;
     }
+    // CodeWarrior does not distinguish static and non-const instance methods
+    // in all mangled names. Prefer existing ABI evidence, then the established
+    // class naming convention; never infer membership from std alone.
+    private boolean instanceMethod(Function f, Sig s) {
+        if(s.scope.isEmpty()) return false;
+        if(s.member || "__thiscall".equals(f.getCallingConventionName())) return true;
+        for(Parameter p:f.getParameters())
+            if(p.isAutoParameter() && "this".equals(p.getName())) return true;
+        String owner=s.scope.get(s.scope.size()-1);
+        if(classes.contains(s.scope) && owner.matches("[TCS][A-Z].*")) return true;
+        Parameter[] old=f.getParameters();
+        return classes.contains(s.scope) && old.length>s.args.size() && old.length>0 && old[0].getDataType() instanceof Pointer;
+    }
     private void recoverAggregates(List<Work> work) throws Exception {
         aggregateEvidence.clear(); uncertainAggregates.clear();
         DecompInterface dec=new DecompInterface();
@@ -186,7 +199,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                     } else { int words=integerWords(t); if(words<0) { supported=false; break; } known+=words; }
                 }
                 if(!supported || candidate==null) continue;
-                boolean member=s.member || "__thiscall".equals(f.getCallingConventionName());
+                boolean member=instanceMethod(f,s);
                 if(!member && classes.contains(s.scope)) continue; // ambiguous static/member
                 boolean[] used=new boolean[11];
                 // High p-code input varnodes include undeclared live-in registers (in_rN).
@@ -224,7 +237,7 @@ public class CodeWarriorDemangle extends GhidraScript {
         }
     }
     @Override public void run() throws Exception {
-        println("V4.8: modifying program "+currentProgram.getName());
+        println("V4.9: modifying program "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
@@ -259,7 +272,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                 boolean resultBuffer=s.ret!=null && s.ret.kind=='n' &&
                     s.ret.path.get(s.ret.path.size()-1).contains("<") && datatype(s.ret).isNotYetDefined();
                 boolean autoThis=false; for(Parameter p:oldParams) if(p.isAutoParameter()&&p.getName().equals("this")) autoThis=true;
-                boolean member=autoThis || s.member || (classes.contains(s.scope) && !s.scope.isEmpty() && oldParams.length>s.args.size() && oldParams.length>0 && oldParams[0].getDataType() instanceof Pointer);
+                boolean member=instanceMethod(f,s);
                 int oldIndex=0;
                 if(resultBuffer && member) throw new IllegalArgumentException("member aggregate return: hidden parameter ordering requires verification");
                 if(resultBuffer) {
@@ -269,7 +282,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                 }
                 if(member&&!s.scope.isEmpty()) {
                     // The calling convention supplies the implicit object parameter.
-                    if(oldParams.length>0) oldIndex=1;
+                    if(oldParams.length>0 && (autoThis || oldParams.length>s.args.size())) oldIndex=1;
                 }
                 boolean unresolved=false;
                 for(T a:s.args) {
@@ -279,7 +292,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                     params.add(new ParameterImpl(n,d,currentProgram)); oldIndex+=Math.max(1,(d.getLength()+3)/4);
                 }
                 if(unresolved) {
-                    if(member&&!autoThis&&oldParams.length>0&&!oldParams[0].isAutoParameter()) { oldParams[0].setDataType(new PointerDataType(named(s.scope),dtm),SRC); }
+                    // Do not overwrite the first explicit argument when membership is inferred.
                     throw new IllegalArgumentException("unresolved aggregate; existing storage retained");
                 }
 
