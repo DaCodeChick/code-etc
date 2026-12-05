@@ -116,26 +116,29 @@ public class CodeWarriorDemangle extends GhidraScript {
         };
     }
     @Override public void run() throws Exception {
+        println("V3: modifying program "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; Sig s=parse(f.getName()); if(s==null)continue; work.add(new Work(f,f.getName(),s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
-        int typeTx=currentProgram.startTransaction("CodeWarrior type inventory");
-        boolean typeCommit=false;
-        try { for(List<String> path:classes) { monitor.checkCancelled(); DataType d=named(path); println("Type: "+d.getPathName()); } typeCommit=true; } finally { currentProgram.endTransaction(typeTx,typeCommit); }
+        
+        
+        for(List<String> path:classes) { monitor.checkCancelled(); DataType d=named(path); if(dtm.getDataType(d.getCategoryPath(),d.getName())==null) throw new IllegalStateException("Type missing: "+d.getPathName()); println("Verified type: "+d.getPathName()); }
         for(Work w:work) {
-            monitor.checkCancelled(); Function f=w.f; Sig s=w.sig; int tx=currentProgram.startTransaction("CodeWarrior symbol"); boolean commit=false;
+            monitor.checkCancelled(); Function f=w.f; Sig s=w.sig; boolean commit=false;
             try {
                 Namespace ns=namespace(s.scope); if(classes.contains(s.scope))named(s.scope);
                 f.setParentNamespace(ns); f.setName(safe(s.name),SourceType.USER_DEFINED);
-                println(w.original+" -> "+f.getName(true));
+                Function actual=currentProgram.getFunctionManager().getFunctionAt(f.getEntryPoint());
+                if(actual==null || !actual.getName().equals(safe(s.name)) || !actual.getParentNamespace().equals(ns)) throw new IllegalStateException("Rename readback failed at "+f.getEntryPoint());
+                println("Verified rename at "+f.getEntryPoint()+": "+w.original+" -> "+actual.getName(true));
                 String full=(s.scope.isEmpty()?"":String.join("::",s.scope)+"::")+s.name;
                 String note="CodeWarrior: "+w.original+"\n"+describe(s.ret)+" "+full+"("+arguments(s.args,s.varargs)+")"+(s.quals.contains("C")?" const":"")+(s.quals.contains("V")?" volatile":"");
                 String old=f.getComment(); if(old==null||!old.contains(note))f.setComment(old==null||old.isEmpty()?note:old+"\n\n"+note);
                 commit=true;
-            } catch(Exception e) { println(w.original+": "+e); fail++; } finally { currentProgram.endTransaction(tx,commit); }
+            } catch(Exception e) { println(w.original+": "+e); fail++; } 
             if(!commit)continue;
             if(f.getSignatureSource()==SourceType.USER_DEFINED) { partial++; continue; }
-            tx=currentProgram.startTransaction("CodeWarrior signature"); commit=false;
+            commit=false;
             try {
                 List<Parameter> params=new ArrayList<>();
                 // Let Ghidra handle automatic this parameters if its convention supplies one.
@@ -145,8 +148,10 @@ public class CodeWarriorDemangle extends GhidraScript {
                 f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
                 f.setVarArgs(s.varargs); if(s.ret!=null) { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
                 commit=true; ok++;
-            } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } finally { currentProgram.endTransaction(tx,commit); }
+            } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } 
         }
+        int verified=0; for(Work w:work) { Function f=currentProgram.getFunctionManager().getFunctionAt(w.f.getEntryPoint()); if(f!=null && f.getName().equals(safe(w.sig.name)) && f.getParentNamespace().equals(namespace(w.sig.scope))) verified++; }
+        println("Final database readback: "+verified+" / "+work.size()+" function names and scopes match");
         println("CodeWarrior: "+ok+" signatures applied, "+partial+" partial, "+fail+" failed; "+work.size()+" candidates");
     }
 }
