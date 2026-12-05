@@ -141,7 +141,7 @@ public class CodeWarriorDemangle extends GhidraScript {
         };
     }
     @Override public void run() throws Exception {
-        println("V4.1: modifying program "+currentProgram.getName());
+        println("V4.3: modifying program "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
@@ -171,10 +171,10 @@ public class CodeWarriorDemangle extends GhidraScript {
                 List<Parameter> params=new ArrayList<>();
                 Parameter[] oldParams=f.getParameters();
                 boolean autoThis=false; for(Parameter p:oldParams) if(p.isAutoParameter()&&p.getName().equals("this")) autoThis=true;
-                boolean member=s.member || (classes.contains(s.scope) && !s.scope.isEmpty() && oldParams.length>s.args.size() && oldParams.length>0 && oldParams[0].getDataType() instanceof Pointer);
+                boolean member=autoThis || s.member || (classes.contains(s.scope) && !s.scope.isEmpty() && oldParams.length>s.args.size() && oldParams.length>0 && oldParams[0].getDataType() instanceof Pointer);
                 int oldIndex=0;
                 if(member&&!s.scope.isEmpty()) {
-                    if(!autoThis) params.add(new ParameterImpl(oldParams.length>0 && !oldParams[0].isAutoParameter() && oldParams[0].getSource()!=SourceType.DEFAULT ? oldParams[0].getName() : null,new PointerDataType(named(s.scope),dtm),currentProgram));
+                    // The calling convention supplies the implicit object parameter.
                     if(oldParams.length>0) oldIndex=1;
                 }
                 // Infer only a single unknown aggregate when the existing signature has a contiguous 32-bit register sequence.
@@ -200,7 +200,16 @@ public class CodeWarriorDemangle extends GhidraScript {
                     throw new IllegalArgumentException("unresolved aggregate; existing storage retained");
                 }
 
-                f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
+                if(member && !s.scope.isEmpty()) {
+                    if(currentProgram.getCompilerSpec().getCallingConvention("__thiscall")==null) throw new IllegalArgumentException("compiler specification has no __thiscall; existing signature retained");
+                    // Update convention and explicit parameters together; do not duplicate auto-this.
+                    f.updateFunction("__thiscall", null, params, Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SRC);
+                    boolean hasThis=false;
+                    for(Parameter p:f.getParameters()) if(p.isAutoParameter() && p.getName().equals("this")) hasThis=true;
+                    if(!hasThis) println("WARNING: "+w.original+": __thiscall did not generate auto-this; inspect compiler specification");
+                } else {
+                    f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
+                }
                 f.setVarArgs(s.varargs);
                 commit=true; ok++;
             } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } 
