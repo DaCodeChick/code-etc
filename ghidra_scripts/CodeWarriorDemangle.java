@@ -79,7 +79,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                     if(p.peek()=='_') { p.take(); ret=p.type(); }
                     if(p.peek()!='\0') continue;
                     boolean member=!q.isEmpty();
-                    if((name.equals("__ct")||name.equals("__dt"))&&!scope.isEmpty()) { name=(name.equals("__dt")?"~":"")+scope.get(scope.size()-1); member=true; /* ABI return is not assumed. */ }
+                    if((name.equals("__ct")||name.equals("__dt"))&&!scope.isEmpty()) { name=(name.equals("__dt")?"~":"")+scope.get(scope.size()-1); member=true; if(!name.startsWith("~")) ret=new T('P',null,List.of(),new T('n',null,scope,null,0,List.of(),false),0,List.of(),false); }
                     else if(name.startsWith("__op")) { Parser conv=new Parser(name.substring(4)); ret=conv.type(); if(conv.peek()!='\0') continue; name="operator "+describe(ret); member=true; }
                     else if(name.startsWith("__")&&OPS.containsKey(name.substring(2).split("<",2)[0])) name="operator "+OPS.get(name.substring(2).split("<",2)[0])+(name.contains("<")?name.substring(name.indexOf('<')):"");
                     return new Sig(name,scope,q,a,ret,var,member);
@@ -165,6 +165,9 @@ public class CodeWarriorDemangle extends GhidraScript {
             
             commit=false;
             try {
+                if(s.ret!=null) { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
+            } catch(Exception e) { println(w.original+" (return recovery failed): "+e); }
+            try {
                 List<Parameter> params=new ArrayList<>();
                 Parameter[] oldParams=f.getParameters();
                 boolean autoThis=false; for(Parameter p:oldParams) if(p.isAutoParameter()&&p.getName().equals("this")) autoThis=true;
@@ -177,7 +180,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                 // Infer only a single unknown aggregate when the existing signature has a contiguous 32-bit register sequence.
                 int unknown=0; T aggregate=null; int knownWords=0;
                 for(T t:s.args) { DataType d=datatype(t); if(d.isNotYetDefined()) { unknown++; aggregate=t; } else knownWords+=(d.getLength()+3)/4; }
-                if(unknown==1 && aggregate.kind=='n' && s.ret==null && oldParams.length>oldIndex) {
+                if(unknown==1 && aggregate.kind=='n' && (s.ret==null || s.ret.kind=='P') && oldParams.length>oldIndex) {
                     boolean contiguous=true; for(int k=oldIndex;k<oldParams.length;k++) { Parameter p=oldParams[k]; if(p.getLength()!=4 || p.getRegister()==null || !p.getRegister().getName().equals("r"+(3+k))) contiguous=false; }
                     int bytes=(oldParams.length-oldIndex-knownWords)*4;
                     DataType d=datatype(aggregate);
@@ -196,7 +199,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                     if(member&&!autoThis&&oldParams.length>0&&!oldParams[0].isAutoParameter()) { oldParams[0].setDataType(new PointerDataType(named(s.scope),dtm),SRC); }
                     throw new IllegalArgumentException("unresolved aggregate; existing storage retained");
                 }
-                if(s.ret!=null) { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
+
                 f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
                 f.setVarArgs(s.varargs);
                 commit=true; ok++;
