@@ -6,6 +6,8 @@ import ghidra.program.model.data.*;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.symbol.*;
 import java.util.*;
+import ghidra.app.decompiler.*;
+import ghidra.program.model.pcode.*;
 
 public class CodeWarriorDemangle extends GhidraScript {
     private static final SourceType SRC = SourceType.ANALYSIS;
@@ -28,7 +30,7 @@ public class CodeWarriorDemangle extends GhidraScript {
         char peek() { return i<s.length()?s.charAt(i):'\0'; }
         char take() { if(i>=s.length()) throw new IllegalArgumentException("unexpected end"); return s.charAt(i++); }
         int number() { int start=i; while(Character.isDigit(peek())) i++; if(start==i) throw new IllegalArgumentException("expected number"); return Integer.parseInt(s.substring(start,i)); }
-        String name() { int n=number(); if(n<=0 || n>s.length()-i) throw new IllegalArgumentException("bad name length"); String r=s.substring(i,i+n); i+=n; return r; }
+        String name() { int n=number(); if(n<=0 || n>s.length()-i) throw new IllegalArgumentException("bad name length"); String r=s.substring(i,i+n); i+=n; return decodeTemplate(r); }
         List<String> path() { int n=1; if(peek()=='Q') { take(); n=take()-'0'; if(peek()=='_') take(); } if(n<1||n>9) throw new IllegalArgumentException("bad scope count"); List<String> r=new ArrayList<>(); while(n-->0) r.add(name()); return List.copyOf(r); }
         T type() {
             char c=peek();
@@ -44,13 +46,32 @@ public class CodeWarriorDemangle extends GhidraScript {
         }
         List<T> args() { List<T> a=new ArrayList<>(); boolean v=false; while(peek()!='\0'&&peek()!='_') { if(peek()=='e') { take(); v=true; break; } a.add(type()); } if(a.size()==1&&a.get(0).equals(primitive("v"))) a.clear(); if(a.contains(primitive("v"))) throw new IllegalArgumentException("void argument"); variadic=v; return List.copyOf(a); }
     }
+    private static String decodeTemplate(String name) {
+        int start=name.indexOf('<'); if(start<0 || !name.endsWith(">")) return name;
+        String body=name.substring(start+1,name.length()-1); List<String> parts=new ArrayList<>();
+        int depth=0, begin=0;
+        for(int i=0;i<=body.length();i++) {
+            if(i==body.length() || (body.charAt(i)==',' && depth==0)) {
+                String a=body.substring(begin,i); try { Parser p=new Parser(a); T t=p.type(); if(p.peek()=='\0') a=render(t); } catch(RuntimeException ignored) {} parts.add(a); begin=i+1;
+            } else if(body.charAt(i)=='<') depth++; else if(body.charAt(i)=='>') depth--;
+        }
+        return name.substring(0,start)+"<"+String.join(", ",parts)+">";
+    }
+    private static String render(T t) {
+        return switch(t.kind) {
+            case 'n' -> String.join("::",t.path);
+            case 'P' -> render(t.child)+"*"; case 'R' -> render(t.child)+"&";
+            case 'C' -> render(t.child)+" const"; case 'V' -> render(t.child)+" volatile";
+            case 'p' -> switch(t.code) { case "c" -> "char"; case "Uc" -> "unsigned char"; case "Sc" -> "signed char"; case "i","Si" -> "int"; case "Ui" -> "unsigned int"; case "l","Sl" -> "long"; case "Ul" -> "unsigned long"; case "s","Ss" -> "short"; case "Us" -> "unsigned short"; case "b" -> "bool"; case "f" -> "float"; case "d" -> "double"; case "v" -> "void"; default -> t.code; }; default -> t.toString();
+        };
+    }
     private Sig parse(String original) {
         String clean=original.startsWith(".")?original.substring(1):original;
         for(String s:List.of(clean,clean.startsWith("_")?clean.substring(1):clean)) {
             for(int j=s.length()-2;j>0;j--) {
                 if(!s.startsWith("__",j)) continue;
                 try {
-                    String name=s.substring(0,j); Parser p=new Parser(s.substring(j+2));
+                    String name=decodeTemplate(s.substring(0,j)); Parser p=new Parser(s.substring(j+2));
                     List<String> scope=List.of(); if(Character.isDigit(p.peek())||p.peek()=='Q') scope=p.path();
                     String q=""; while(p.peek()=='C'||p.peek()=='V') q+=p.take();
                     if(p.take()!='F') continue;
@@ -60,14 +81,18 @@ public class CodeWarriorDemangle extends GhidraScript {
                     boolean member=!q.isEmpty();
                     if((name.equals("__ct")||name.equals("__dt"))&&!scope.isEmpty()) { name=(name.equals("__dt")?"~":"")+scope.get(scope.size()-1); member=true; /* ABI return is not assumed. */ }
                     else if(name.startsWith("__op")) { Parser conv=new Parser(name.substring(4)); ret=conv.type(); if(conv.peek()!='\0') continue; name="operator "+describe(ret); member=true; }
-                    else if(name.startsWith("__")&&OPS.containsKey(name.substring(2))) name="operator "+OPS.get(name.substring(2));
+                    else if(name.startsWith("__")&&OPS.containsKey(name.substring(2).split("<",2)[0])) name="operator "+OPS.get(name.substring(2).split("<",2)[0])+(name.contains("<")?name.substring(name.indexOf('<')):"");
                     return new Sig(name,scope,q,a,ret,var,member);
                 } catch(RuntimeException ignored) { }
             }
         }
         return null;
     }
-    private static String safe(String s) { StringBuilder b=new StringBuilder(); for(char c:s.toCharArray()) { if(Character.isLetterOrDigit(c)||c=='_'||c=='$'||c=='~') b.append(c); else b.append(String.format("_%04x_",(int)c)); } return b.toString(); }
+    private static String safe(String s) { return s.replace("::", "_").replaceAll("\\s+", ""); }
+    private static String original(Function f) {
+        String c=f.getComment(); if(c!=null) for(String line:c.split("\\R")) if(line.startsWith("CodeWarrior: ")) return line.substring(13).trim();
+        return f.getName();
+    }
     private String describe(T t) {
         if(t==null) return "<unknown return>";
         return switch(t.kind) {
@@ -111,14 +136,14 @@ public class CodeWarriorDemangle extends GhidraScript {
             case 'P','R' -> new PointerDataType(datatype(t.child),dtm);
             case 'C','V' -> datatype(t.child);
             case 'A' -> { DataType d=datatype(t.child); if(d.isNotYetDefined()||d.getLength()<=0) throw new IllegalArgumentException("unknown array element layout"); yield new ArrayDataType(d,t.count,d.getLength(),dtm); }
-            case 'F' -> { String name="fn_"+Integer.toUnsignedString(t.hashCode(),16); FunctionDefinitionDataType d=new FunctionDefinitionDataType(new CategoryPath("/CodeWarrior/FunctionTypes"),name,dtm); d.setReturnType(datatype(t.child)); ParameterDefinition[] a=new ParameterDefinition[t.args.size()]; for(int i=0;i<a.length;i++)a[i]=new ParameterDefinitionImpl("arg"+i,datatype(t.args.get(i)),null); d.setArguments(a); d.setVarArgs(t.varargs); yield dtm.addDataType(d,DataTypeConflictHandler.DEFAULT_HANDLER); }
+            case 'F' -> { String name="fn_"+Integer.toUnsignedString(t.hashCode(),16); FunctionDefinitionDataType d=new FunctionDefinitionDataType(new CategoryPath("/CodeWarrior/FunctionTypes"),name,dtm); d.setReturnType(datatype(t.child)); ParameterDefinition[] a=new ParameterDefinition[t.args.size()]; for(int i=0;i<a.length;i++)a[i]=new ParameterDefinitionImpl(null,datatype(t.args.get(i)),null); d.setArguments(a); d.setVarArgs(t.varargs); yield dtm.addDataType(d,DataTypeConflictHandler.DEFAULT_HANDLER); }
             default -> primitiveType(t.code).clone(dtm);
         };
     }
     @Override public void run() throws Exception {
-        println("V3: modifying program "+currentProgram.getName());
+        println("V4.1: modifying program "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
-        for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; Sig s=parse(f.getName()); if(s==null)continue; work.add(new Work(f,f.getName(),s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
+        for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
         
         
@@ -137,16 +162,43 @@ public class CodeWarriorDemangle extends GhidraScript {
                 commit=true;
             } catch(Exception e) { println(w.original+": "+e); fail++; } 
             if(!commit)continue;
-            if(f.getSignatureSource()==SourceType.USER_DEFINED) { partial++; continue; }
+            
             commit=false;
             try {
                 List<Parameter> params=new ArrayList<>();
-                // Let Ghidra handle automatic this parameters if its convention supplies one.
-                boolean autoThis=false; for(Parameter p:f.getParameters())if(p.isAutoParameter()&&p.getName().equals("this"))autoThis=true;
-                if(s.member&&!s.scope.isEmpty()&&!autoThis)params.add(new ParameterImpl("this",new PointerDataType(named(s.scope),dtm),currentProgram));
-                int i=0; for(T a:s.args) { DataType d=a.kind=='A'?new PointerDataType(datatype(a.child),dtm):datatype(a); if(d.isNotYetDefined()||d.getLength()<=0)throw new IllegalArgumentException("unknown by-value layout: "+describe(a)); params.add(new ParameterImpl("arg"+i++,d,currentProgram)); }
+                Parameter[] oldParams=f.getParameters();
+                boolean autoThis=false; for(Parameter p:oldParams) if(p.isAutoParameter()&&p.getName().equals("this")) autoThis=true;
+                boolean member=s.member || (classes.contains(s.scope) && !s.scope.isEmpty() && oldParams.length>s.args.size() && oldParams.length>0 && oldParams[0].getDataType() instanceof Pointer);
+                int oldIndex=0;
+                if(member&&!s.scope.isEmpty()) {
+                    if(!autoThis) params.add(new ParameterImpl(oldParams.length>0 && !oldParams[0].isAutoParameter() && oldParams[0].getSource()!=SourceType.DEFAULT ? oldParams[0].getName() : null,new PointerDataType(named(s.scope),dtm),currentProgram));
+                    if(oldParams.length>0) oldIndex=1;
+                }
+                // Infer only a single unknown aggregate when the existing signature has a contiguous 32-bit register sequence.
+                int unknown=0; T aggregate=null; int knownWords=0;
+                for(T t:s.args) { DataType d=datatype(t); if(d.isNotYetDefined()) { unknown++; aggregate=t; } else knownWords+=(d.getLength()+3)/4; }
+                if(unknown==1 && aggregate.kind=='n' && s.ret==null && oldParams.length>oldIndex) {
+                    boolean contiguous=true; for(int k=oldIndex;k<oldParams.length;k++) { Parameter p=oldParams[k]; if(p.getLength()!=4 || p.getRegister()==null || !p.getRegister().getName().equals("r"+(3+k))) contiguous=false; }
+                    int bytes=(oldParams.length-oldIndex-knownWords)*4;
+                    DataType d=datatype(aggregate);
+                    if(contiguous && bytes>0 && bytes<=32 && d instanceof Structure stype && stype.isNotYetDefined()) {
+                        stype.growStructure(bytes); stype.setDescription("Provisional size inferred from existing PPC register parameters; layout unverified"); println("Inferred aggregate size: "+d.getPathName()+" = "+bytes);
+                    }
+                }
+                boolean unresolved=false;
+                for(T a:s.args) {
+                    DataType d=a.kind=='A'?new PointerDataType(datatype(a.child),dtm):datatype(a);
+                    if(d.isNotYetDefined()||d.getLength()<=0) { unresolved=true; break; }
+                    String n=oldIndex<oldParams.length && !oldParams[oldIndex].isAutoParameter() && oldParams[oldIndex].getSource()!=SourceType.DEFAULT ? oldParams[oldIndex].getName():null;
+                    params.add(new ParameterImpl(n,d,currentProgram)); oldIndex+=Math.max(1,(d.getLength()+3)/4);
+                }
+                if(unresolved) {
+                    if(member&&!autoThis&&oldParams.length>0&&!oldParams[0].isAutoParameter()) { oldParams[0].setDataType(new PointerDataType(named(s.scope),dtm),SRC); }
+                    throw new IllegalArgumentException("unresolved aggregate; existing storage retained");
+                }
+                if(s.ret!=null) { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
                 f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
-                f.setVarArgs(s.varargs); if(s.ret!=null) { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
+                f.setVarArgs(s.varargs);
                 commit=true; ok++;
             } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } 
         }
