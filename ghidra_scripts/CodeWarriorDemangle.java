@@ -148,14 +148,90 @@ public class CodeWarriorDemangle extends GhidraScript {
             default -> primitiveType(t.code).clone(dtm);
         };
     }
+    // Collect live-in register evidence before changing any signatures.
+    private final Map<List<String>, Set<Integer>> aggregateEvidence = new HashMap<>();
+    private final Set<List<String>> uncertainAggregates = new HashSet<>();
+    private boolean provisional(Structure stype) {
+        String desc=stype.getDescription();
+        return stype.isNotYetDefined() || (desc!=null && desc.startsWith("Provisional size inferred") && stype.getNumDefinedComponents()==0);
+    }
+    private int gpr(Varnode v) {
+        if(v==null || !v.isRegister()) return -1;
+        for(int n=3;n<=10;n++) {
+            var r=currentProgram.getRegister("r"+n);
+            if(r!=null && v.getAddress().getAddressSpace().equals(r.getAddress().getAddressSpace()) &&
+                v.getOffset()>=r.getAddress().getOffset() &&
+                v.getOffset()+v.getSize()<=r.getAddress().getOffset()+r.getMinimumByteSize()) return n;
+        }
+        return -1;
+    }
+    private int integerWords(T t) {
+        if(t.kind=='C'||t.kind=='V') return integerWords(t.child);
+        if(t.kind=='P'||t.kind=='R'||t.kind=='A') return 1;
+        if(t.kind!='p' || Set.of("f","d","r","v","x","Ux","Sx").contains(t.code)) return -1;
+        int size=datatype(t).getLength(); return size>0 && size<=4 ? 1 : -1;
+    }
+    private void recoverAggregates(List<Work> work) throws Exception {
+        aggregateEvidence.clear(); uncertainAggregates.clear();
+        DecompInterface dec=new DecompInterface();
+        try {
+            if(!dec.openProgram(currentProgram)) { println("Aggregate analysis: decompiler unavailable"); return; }
+            for(Work w:work) {
+                monitor.checkCancelled(); Sig s=w.sig; Function f=w.f;
+                if(s.varargs || (s.ret!=null && s.ret.kind=='n')) continue;
+                T candidate=null; int known=0; boolean supported=true;
+                for(T t:s.args) {
+                    if(t.kind=='n' && datatype(t) instanceof Structure stype && provisional(stype)) {
+                        if(candidate!=null) { supported=false; break; } candidate=t;
+                    } else { int words=integerWords(t); if(words<0) { supported=false; break; } known+=words; }
+                }
+                if(!supported || candidate==null) continue;
+                boolean member=s.member || "__thiscall".equals(f.getCallingConventionName());
+                if(!member && classes.contains(s.scope)) continue; // ambiguous static/member
+                boolean[] used=new boolean[11];
+                // High p-code input varnodes include undeclared live-in registers (in_rN).
+                DecompileResults result=dec.decompileFunction(f,30,monitor);
+                if(!result.decompileCompleted() || result.getHighFunction()==null) continue;
+                Iterator<PcodeOpAST> ops=result.getHighFunction().getPcodeOps();
+                while(ops.hasNext()) {
+                    PcodeOpAST op=ops.next();
+                    for(int i=0;i<op.getNumInputs();i++) {
+                        Varnode v=op.getInput(i); int n=gpr(v);
+                        if(n>=3 && v.isInput()) used[n]=true;
+                    }
+                }
+                int last=2; for(int n=3;n<=10;n++) if(used[n]) last=n;
+                // Do not infer a size from a register-window boundary or holes.
+                boolean contiguous=last>=3 && last<10;
+                for(int n=3;n<=last;n++) if(!used[n]) contiguous=false;
+                int bytes=(last-2-(member?1:0)-known)*4;
+                if(!contiguous || bytes<8 || bytes>28) continue;
+                aggregateEvidence.computeIfAbsent(candidate.path,k->new HashSet<>()).add(bytes);
+                println("Aggregate live-in evidence: "+describe(candidate)+" = "+bytes+" bytes at "+f.getEntryPoint()+" (r3-r"+last+")");
+            }
+        } finally { dec.dispose(); }
+        for(var entry:aggregateEvidence.entrySet()) {
+            if(entry.getValue().size()!=1) { uncertainAggregates.add(entry.getKey()); println("Conflicting aggregate evidence: "+entry.getKey()+" "+entry.getValue()); continue; }
+            int bytes=entry.getValue().iterator().next();
+            DataType d=named(entry.getKey());
+            if(d instanceof Structure stype && provisional(stype)) {
+                if(!stype.isNotYetDefined() && stype.getLength()>bytes) { uncertainAggregates.add(entry.getKey()); println("Existing provisional aggregate larger than evidence; not shrinking: "+d.getPathName()); continue; }
+                int current=stype.isNotYetDefined()?0:stype.getLength();
+                if(bytes>current) stype.growStructure(bytes-current);
+                stype.setDescription("Provisional size inferred from contiguous PPC live-in registers; layout and exact size unverified");
+                println("Provisional aggregate: "+d.getPathName()+" = "+stype.getLength());
+            }
+        }
+    }
     @Override public void run() throws Exception {
-        println("V4.6: modifying program "+currentProgram.getName());
+        println("V4.7: modifying program "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
         
         
         for(List<String> path:classes) { monitor.checkCancelled(); DataType d=named(path); if(dtm.getDataType(d.getCategoryPath(),d.getName())==null) throw new IllegalStateException("Type missing: "+d.getPathName()); println("Verified type: "+d.getPathName()); }
+        recoverAggregates(work);
         for(Work w:work) {
             monitor.checkCancelled(); Function f=w.f; Sig s=w.sig; boolean commit=false;
             try {
@@ -175,6 +251,7 @@ public class CodeWarriorDemangle extends GhidraScript {
             try {
                 if(s.ret!=null && s.ret.kind!='n') { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
             } catch(Exception e) { println(w.original+" (return recovery failed): "+e); }
+            int signatureTx=currentProgram.startTransaction("CodeWarrior signature "+f.getEntryPoint());
             try {
                 List<Parameter> params=new ArrayList<>();
                 Parameter[] oldParams=f.getParameters();
@@ -195,21 +272,10 @@ public class CodeWarriorDemangle extends GhidraScript {
                     // The calling convention supplies the implicit object parameter.
                     if(oldParams.length>0) oldIndex=1;
                 }
-                // Infer only a single unknown aggregate when the existing signature has a contiguous 32-bit register sequence.
-                int unknown=0; T aggregate=null; int knownWords=0;
-                for(T t:s.args) { DataType d=datatype(t); if(d.isNotYetDefined()) { unknown++; aggregate=t; } else knownWords+=(d.getLength()+3)/4; }
-                if(unknown==1 && aggregate.kind=='n' && (s.ret==null || s.ret.kind=='P') && oldParams.length>oldIndex) {
-                    boolean contiguous=true; for(int k=oldIndex;k<oldParams.length;k++) { Parameter p=oldParams[k]; if(p.getLength()!=4 || p.getRegister()==null || !p.getRegister().getName().equals("r"+(3+k))) contiguous=false; }
-                    int bytes=(oldParams.length-oldIndex-knownWords)*4;
-                    DataType d=datatype(aggregate);
-                    if(contiguous && bytes>0 && bytes<=32 && d instanceof Structure stype && stype.isNotYetDefined()) {
-                        stype.growStructure(bytes); stype.setDescription("Provisional size inferred from existing PPC register parameters; layout unverified"); println("Inferred aggregate size: "+d.getPathName()+" = "+bytes);
-                    }
-                }
                 boolean unresolved=false;
                 for(T a:s.args) {
                     DataType d=a.kind=='A'?new PointerDataType(datatype(a.child),dtm):datatype(a);
-                    if(d.isNotYetDefined()||d.getLength()<=0) { unresolved=true; break; }
+                    if(d.isNotYetDefined()||d.getLength()<=0 || (a.kind=='n' && (uncertainAggregates.contains(a.path) || (d instanceof Structure stype && provisional(stype) && !aggregateEvidence.containsKey(a.path))))) { unresolved=true; break; }
                     String n=oldIndex<oldParams.length && !oldParams[oldIndex].isAutoParameter() && oldParams[oldIndex].getSource()!=SourceType.DEFAULT ? oldParams[oldIndex].getName():null;
                     params.add(new ParameterImpl(n,d,currentProgram)); oldIndex+=Math.max(1,(d.getLength()+3)/4);
                 }
@@ -245,13 +311,33 @@ public class CodeWarriorDemangle extends GhidraScript {
                     if (!actualParam.getFormalDataType().isEquivalent(params.get(k).getFormalDataType())) throw new IllegalStateException("parameter type mismatch at explicit index "+k);
                     if (actualParam.getVariableStorage().isUnassignedStorage()) throw new IllegalStateException("unassigned storage at explicit index "+k);
                 }
+                // Verify integer-only aggregate signatures occupy consecutive GPR slots.
+                boolean checkGprs=!resultBuffer && !s.varargs && (s.ret==null || s.ret.kind!='n');
+                boolean hasAggregate=false; int slot=member?4:3;
+                for(T a:s.args) { if(a.kind=='n') hasAggregate=true; else if(integerWords(a)<0) checkGprs=false; }
+                if(checkGprs && hasAggregate) {
+                    for(int k=0;k<s.args.size();k++) {
+                        Parameter p=actualParams.get(k); T a=s.args.get(k);
+                        int words=a.kind=='n'?(datatype(a).getLength()+3)/4:integerWords(a);
+                        if(slot+words-1>10) break; // stack boundary requires separate analysis
+                        Set<Integer> regs=new HashSet<>();
+                        for(Varnode v:p.getVariableStorage().getVarnodes()) {
+                            for(int n=3;n<=10;n++) {
+                                var r=currentProgram.getRegister("r"+n);
+                                if(r!=null && v.isRegister() && v.getAddress().getAddressSpace().equals(r.getAddress().getAddressSpace()) && v.getOffset()<r.getAddress().getOffset()+r.getMinimumByteSize() && v.getOffset()+v.getSize()>r.getAddress().getOffset()) regs.add(n);
+                            }
+                        }
+                        for(int n=slot;n<slot+words;n++) if(!regs.contains(n)) throw new IllegalStateException("aggregate ABI storage mismatch: expected r"+n+" for explicit parameter "+k+", got "+p.getVariableStorage());
+                        slot+=words;
+                    }
+                }
                 if(resultBuffer) {
                     Parameter first=actualParams.get(0);
                     if(first.getRegister()==null || !first.getRegister().getName().equals("r3")) throw new IllegalStateException("result buffer not allocated to r3");
                     println("Provisional explicit result buffer at "+f.getEntryPoint()+"; source return: "+describe(s.ret));
                 }
                 commit=true; ok++;
-            } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } 
+            } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } finally { currentProgram.endTransaction(signatureTx,commit); }
         }
         int verified=0; for(Work w:work) { Function f=currentProgram.getFunctionManager().getFunctionAt(w.f.getEntryPoint()); if(f!=null && f.getName().equals(safe(w.sig.name)) && f.getParentNamespace().equals(namespace(w.sig.scope))) verified++; }
         println("Final database readback: "+verified+" / "+work.size()+" function names and scopes match");
