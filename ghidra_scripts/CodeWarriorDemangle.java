@@ -149,7 +149,7 @@ public class CodeWarriorDemangle extends GhidraScript {
         };
     }
     @Override public void run() throws Exception {
-        println("V4.5: modifying program "+currentProgram.getName());
+        println("V4.6: modifying program "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
@@ -173,14 +173,24 @@ public class CodeWarriorDemangle extends GhidraScript {
             
             commit=false;
             try {
-                if(s.ret!=null) { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
+                if(s.ret!=null && s.ret.kind!='n') { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
             } catch(Exception e) { println(w.original+" (return recovery failed): "+e); }
             try {
                 List<Parameter> params=new ArrayList<>();
                 Parameter[] oldParams=f.getParameters();
+                // Named by-value class returns may use a caller-provided result buffer.
+                // Restrict the explicit fallback to template classes with unknown layout.
+                boolean resultBuffer=s.ret!=null && s.ret.kind=='n' &&
+                    s.ret.path.get(s.ret.path.size()-1).contains("<") && datatype(s.ret).isNotYetDefined();
                 boolean autoThis=false; for(Parameter p:oldParams) if(p.isAutoParameter()&&p.getName().equals("this")) autoThis=true;
                 boolean member=autoThis || s.member || (classes.contains(s.scope) && !s.scope.isEmpty() && oldParams.length>s.args.size() && oldParams.length>0 && oldParams[0].getDataType() instanceof Pointer);
                 int oldIndex=0;
+                if(resultBuffer && member) throw new IllegalArgumentException("member aggregate return: hidden parameter ordering requires verification");
+                if(resultBuffer) {
+                    params.add(new ParameterImpl("__return_storage_ptr",new PointerDataType(datatype(s.ret),dtm),currentProgram));
+                    // Existing V4.5 signatures may have omitted the buffer entirely.
+                    if(oldParams.length>0 && (oldParams[0].getName().equals("__return_storage_ptr") || oldParams.length>s.args.size())) oldIndex=1;
+                }
                 if(member&&!s.scope.isEmpty()) {
                     // The calling convention supplies the implicit object parameter.
                     if(oldParams.length>0) oldIndex=1;
@@ -218,7 +228,13 @@ public class CodeWarriorDemangle extends GhidraScript {
                     for(Parameter p:f.getParameters()) if(p.isAutoParameter() && p.getName().equals("this")) hasThis=true;
                     if(!hasThis) throw new IllegalStateException("__thiscall did not generate auto-this");
                 } else {
-                    f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
+                    if(resultBuffer) f.setReturnType(VoidDataType.dataType,SRC);
+                    else if(s.ret!=null && s.ret.kind=='n') {
+                        DataType result=datatype(s.ret);
+                        if(result.isNotYetDefined()) throw new IllegalArgumentException("unknown named return layout; signature retained");
+                        f.setReturnType(result,SRC);
+                    }
+                    f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
                 }
                 f.setVarArgs(s.varargs);
                 List<Parameter> actualParams = new ArrayList<>();
@@ -228,6 +244,11 @@ public class CodeWarriorDemangle extends GhidraScript {
                     Parameter actualParam=actualParams.get(k);
                     if (!actualParam.getFormalDataType().isEquivalent(params.get(k).getFormalDataType())) throw new IllegalStateException("parameter type mismatch at explicit index "+k);
                     if (actualParam.getVariableStorage().isUnassignedStorage()) throw new IllegalStateException("unassigned storage at explicit index "+k);
+                }
+                if(resultBuffer) {
+                    Parameter first=actualParams.get(0);
+                    if(first.getRegister()==null || !first.getRegister().getName().equals("r3")) throw new IllegalStateException("result buffer not allocated to r3");
+                    println("Provisional explicit result buffer at "+f.getEntryPoint()+"; source return: "+describe(s.ret));
                 }
                 commit=true; ok++;
             } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } 
