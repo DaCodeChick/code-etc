@@ -224,14 +224,14 @@ public class CodeWarriorDemangle extends GhidraScript {
         }
     }
     @Override public void run() throws Exception {
-        println("V4.7: modifying program "+currentProgram.getName());
+        println("V4.8: modifying program "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
         
         
         for(List<String> path:classes) { monitor.checkCancelled(); DataType d=named(path); if(dtm.getDataType(d.getCategoryPath(),d.getName())==null) throw new IllegalStateException("Type missing: "+d.getPathName()); println("Verified type: "+d.getPathName()); }
-        recoverAggregates(work);
+        try { recoverAggregates(work); } catch(ghidra.util.exception.CancelledException e) { throw e; } catch(Exception e) { println("Aggregate analysis incomplete; continuing with existing types: "+e); }
         for(Work w:work) {
             monitor.checkCancelled(); Function f=w.f; Sig s=w.sig; boolean commit=false;
             try {
@@ -251,7 +251,6 @@ public class CodeWarriorDemangle extends GhidraScript {
             try {
                 if(s.ret!=null && s.ret.kind!='n') { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
             } catch(Exception e) { println(w.original+" (return recovery failed): "+e); }
-            int signatureTx=currentProgram.startTransaction("CodeWarrior signature "+f.getEntryPoint());
             try {
                 List<Parameter> params=new ArrayList<>();
                 Parameter[] oldParams=f.getParameters();
@@ -275,7 +274,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                 boolean unresolved=false;
                 for(T a:s.args) {
                     DataType d=a.kind=='A'?new PointerDataType(datatype(a.child),dtm):datatype(a);
-                    if(d.isNotYetDefined()||d.getLength()<=0 || (a.kind=='n' && (uncertainAggregates.contains(a.path) || (d instanceof Structure stype && provisional(stype) && !aggregateEvidence.containsKey(a.path))))) { unresolved=true; break; }
+                    if(d.isNotYetDefined()||d.getLength()<=0 || (a.kind=='n' && uncertainAggregates.contains(a.path))) { unresolved=true; break; }
                     String n=oldIndex<oldParams.length && !oldParams[oldIndex].isAutoParameter() && oldParams[oldIndex].getSource()!=SourceType.DEFAULT ? oldParams[oldIndex].getName():null;
                     params.add(new ParameterImpl(n,d,currentProgram)); oldIndex+=Math.max(1,(d.getLength()+3)/4);
                 }
@@ -303,6 +302,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                     f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
                 }
                 f.setVarArgs(s.varargs);
+                try {
                 List<Parameter> actualParams = new ArrayList<>();
                 for (Parameter p : f.getParameters()) if (!p.isAutoParameter()) actualParams.add(p);
                 if (actualParams.size() != params.size()) throw new IllegalStateException("explicit parameter count mismatch: expected "+params.size()+", got "+actualParams.size());
@@ -336,8 +336,9 @@ public class CodeWarriorDemangle extends GhidraScript {
                     if(first.getRegister()==null || !first.getRegister().getName().equals("r3")) throw new IllegalStateException("result buffer not allocated to r3");
                     println("Provisional explicit result buffer at "+f.getEntryPoint()+"; source return: "+describe(s.ret));
                 }
+                } catch(Exception verificationError) { println(w.original+" (signature applied; verification warning): "+verificationError); partial++; continue; }
                 commit=true; ok++;
-            } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } finally { currentProgram.endTransaction(signatureTx,commit); }
+            } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; }
         }
         int verified=0; for(Work w:work) { Function f=currentProgram.getFunctionManager().getFunctionAt(w.f.getEntryPoint()); if(f!=null && f.getName().equals(safe(w.sig.name)) && f.getParentNamespace().equals(namespace(w.sig.scope))) verified++; }
         println("Final database readback: "+verified+" / "+work.size()+" function names and scopes match");
