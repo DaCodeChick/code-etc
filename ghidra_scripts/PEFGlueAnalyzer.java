@@ -64,7 +64,7 @@ public class PEFGlueAnalyzer extends GhidraScript {
         extension.addReplaceCompilerSpecExtension(XML, monitor);
         println("Compiler specification accepted the p-code fixup.");
         DataTypeManager dtm = currentProgram.getDataTypeManager();
-        CategoryPath category = new CategoryPath("/MacPEF");
+        CategoryPath category = new CategoryPath("/PEF");
         if (dtm.getDataType(category, "TVector") == null) {
             StructureDataType tv = new StructureDataType(category, "TVector", 0, dtm);
             tv.add(new PointerDataType(null, 4, dtm), 4, "entry", "Executable entry address; signature varies by target");
