@@ -88,7 +88,23 @@ public class CodeWarriorDemangle extends GhidraScript {
         }
         return null;
     }
-    private static String safe(String s) { return s.replace("::", "_").replaceAll("\\s+", ""); }
+    // Avoid Ghidra's template normalization and namespace delimiters entirely.
+    // Encode punctuation reversibly, retaining readable type words.
+    private static String safe(String s) {
+        if (!s.contains("<") && !s.contains(">")) return s.replace("::", "_").replaceAll("\\s+", "");
+        StringBuilder out = new StringBuilder();
+        for (char c : s.toCharArray()) {
+            if (Character.isLetterOrDigit(c)) out.append(c);
+            else if (c == '<') out.append("_LT_");
+            else if (c == '>') out.append("_GT_");
+            else if (c == ',') out.append("_COMMA_");
+            else if (c == ':') out.append("_COLON_");
+            else if (c == ' ') out.append("_SP_");
+            else if (c == '_') out.append("_US_");
+            else out.append(String.format("_X%04x_", (int)c));
+        }
+        return out.toString();
+    }
     private static String original(Function f) {
         String c=f.getComment(); if(c!=null) for(String line:c.split("\\R")) if(line.startsWith("CodeWarrior: ")) return line.substring(13).trim();
         return f.getName();
@@ -141,7 +157,7 @@ public class CodeWarriorDemangle extends GhidraScript {
         };
     }
     @Override public void run() throws Exception {
-        println("V4.3: modifying program "+currentProgram.getName());
+        println("V4.4: modifying program "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
@@ -203,14 +219,24 @@ public class CodeWarriorDemangle extends GhidraScript {
                 if(member && !s.scope.isEmpty()) {
                     if(currentProgram.getCompilerSpec().getCallingConvention("__thiscall")==null) throw new IllegalArgumentException("compiler specification has no __thiscall; existing signature retained");
                     // Update convention and explicit parameters together; do not duplicate auto-this.
-                    f.updateFunction("__thiscall", null, params, Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SRC);
+                    // Set the convention first, then replace explicit parameters only.
+                    f.setCallingConvention("__thiscall");
+                    f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, SRC, params.toArray(new Parameter[0]));
                     boolean hasThis=false;
                     for(Parameter p:f.getParameters()) if(p.isAutoParameter() && p.getName().equals("this")) hasThis=true;
-                    if(!hasThis) println("WARNING: "+w.original+": __thiscall did not generate auto-this; inspect compiler specification");
+                    if(!hasThis) throw new IllegalStateException("__thiscall did not generate auto-this");
                 } else {
                     f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
                 }
                 f.setVarArgs(s.varargs);
+                List<Parameter> actualParams = new ArrayList<>();
+                for (Parameter p : f.getParameters()) if (!p.isAutoParameter()) actualParams.add(p);
+                if (actualParams.size() != params.size()) throw new IllegalStateException("explicit parameter count mismatch: expected "+params.size()+", got "+actualParams.size());
+                for (int k=0;k<params.size();k++) {
+                    Parameter actualParam=actualParams.get(k);
+                    if (!actualParam.getFormalDataType().isEquivalent(params.get(k).getFormalDataType())) throw new IllegalStateException("parameter type mismatch at explicit index "+k);
+                    if (actualParam.getVariableStorage().isUnassignedStorage()) throw new IllegalStateException("unassigned storage at explicit index "+k);
+                }
                 commit=true; ok++;
             } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } 
         }
