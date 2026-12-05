@@ -1,0 +1,147 @@
+// Recover Metrowerks CodeWarrior C++ symbols and signatures.
+//@category C++
+
+import ghidra.app.script.GhidraScript;
+import ghidra.program.model.data.*;
+import ghidra.program.model.listing.*;
+import ghidra.program.model.symbol.*;
+import java.util.*;
+
+public class CodeWarriorDemangle extends GhidraScript {
+    private static final SourceType SRC = SourceType.ANALYSIS;
+    private DataTypeManager dtm;
+    private SymbolTable st;
+    private final Set<List<String>> classes = new HashSet<>();
+    private record T(char kind, String code, List<String> path, T child, int count, List<T> args, boolean varargs) {}
+    private record Sig(String name, List<String> scope, String quals, List<T> args, T ret, boolean varargs, boolean member) {}
+    private record Work(Function f, String original, Sig sig) {}
+    private static final Map<String,String> OPS = new HashMap<>();
+    static {
+        String[] keys = "nw dl n wa dla pl mi ml dv md er ad or co nt as lt gt apl ami amu adv amd aer aad aor ls rs als ars eq ne le ge aa oo pp mm cl vc rf cm".replace("n wa", "nwa").split(" ");
+        String[] vals = {"new","delete","new[]","delete[]","+","-","*","/","%","^","&","|","~","!","=","<",">","+=","-=","*=","/=","%=","^=","&=","|=","<<",">>","<<=",">>=","==","!=","<=",">=","&&","||","++","--","()","[]","->",","};
+        for(int i=0;i<keys.length;i++) OPS.put(keys[i],vals[i]);
+    }
+    private static T primitive(String code) { return new T('p',code,List.of(),null,0,List.of(),false); }
+    private static class Parser {
+        final String s; int i; boolean variadic;
+        Parser(String s) { this.s=s; }
+        char peek() { return i<s.length()?s.charAt(i):'\0'; }
+        char take() { if(i>=s.length()) throw new IllegalArgumentException("unexpected end"); return s.charAt(i++); }
+        int number() { int start=i; while(Character.isDigit(peek())) i++; if(start==i) throw new IllegalArgumentException("expected number"); return Integer.parseInt(s.substring(start,i)); }
+        String name() { int n=number(); if(n<=0 || n>s.length()-i) throw new IllegalArgumentException("bad name length"); String r=s.substring(i,i+n); i+=n; return r; }
+        List<String> path() { int n=1; if(peek()=='Q') { take(); n=take()-'0'; if(peek()=='_') take(); } if(n<1||n>9) throw new IllegalArgumentException("bad scope count"); List<String> r=new ArrayList<>(); while(n-->0) r.add(name()); return List.copyOf(r); }
+        T type() {
+            char c=peek();
+            if(Character.isDigit(c)||c=='Q') return new T('n',null,path(),null,0,List.of(),false);
+            take();
+            if("PRCV".indexOf(c)>=0) return new T(c,null,List.of(),type(),0,List.of(),false);
+            if(c=='A') { int n=number(); if(n<=0||take()!='_') throw new IllegalArgumentException("bad array"); return new T(c,null,List.of(),type(),n,List.of(),false); }
+            if(c=='F') { List<T> a=args(); boolean v=variadic; if(take()!='_') throw new IllegalArgumentException("missing return"); return new T(c,null,List.of(),type(),0,a,v); }
+            String k=String.valueOf(c);
+            if(c=='U'||c=='S') k+=take();
+            if(!Set.of("v","b","c","Uc","Sc","s","Us","Ss","i","Ui","Si","l","Ul","Sl","x","Ux","Sx","f","d","r","w").contains(k)) throw new IllegalArgumentException("unsupported type "+k);
+            return primitive(k);
+        }
+        List<T> args() { List<T> a=new ArrayList<>(); boolean v=false; while(peek()!='\0'&&peek()!='_') { if(peek()=='e') { take(); v=true; break; } a.add(type()); } if(a.size()==1&&a.get(0).equals(primitive("v"))) a.clear(); if(a.contains(primitive("v"))) throw new IllegalArgumentException("void argument"); variadic=v; return List.copyOf(a); }
+    }
+    private Sig parse(String original) {
+        for(String s:List.of(original,original.startsWith("_")?original.substring(1):original)) {
+            for(int j=s.length()-2;j>0;j--) {
+                if(!s.startsWith("__",j)) continue;
+                try {
+                    String name=s.substring(0,j); Parser p=new Parser(s.substring(j+2));
+                    List<String> scope=List.of(); if(Character.isDigit(p.peek())||p.peek()=='Q') scope=p.path();
+                    String q=""; while(p.peek()=='C'||p.peek()=='V') q+=p.take();
+                    if(p.take()!='F') continue;
+                    List<T> a=p.args(); boolean var=p.variadic; T ret=null;
+                    if(p.peek()=='_') { p.take(); ret=p.type(); }
+                    if(p.peek()!='\0') continue;
+                    boolean member=!q.isEmpty();
+                    if((name.equals("__ct")||name.equals("__dt"))&&!scope.isEmpty()) { name=(name.equals("__dt")?"~":"")+scope.get(scope.size()-1); member=true; /* ABI return is not assumed. */ }
+                    else if(name.startsWith("__op")) { Parser conv=new Parser(name.substring(4)); ret=conv.type(); if(conv.peek()!='\0') continue; name="operator "+describe(ret); member=true; }
+                    else if(name.startsWith("__")&&OPS.containsKey(name.substring(2))) name="operator "+OPS.get(name.substring(2));
+                    return new Sig(name,scope,q,a,ret,var,member);
+                } catch(RuntimeException ignored) { }
+            }
+        }
+        return null;
+    }
+    private static String safe(String s) { StringBuilder b=new StringBuilder(); for(char c:s.toCharArray()) { if(Character.isLetterOrDigit(c)||c=='_'||c=='$'||c=='~') b.append(c); else b.append(String.format("_%04x_",(int)c)); } return b.toString(); }
+    private String describe(T t) {
+        if(t==null) return "<unknown return>";
+        return switch(t.kind) {
+            case 'n' -> String.join("::",t.path);
+            case 'P' -> describe(t.child)+"*";
+            case 'R' -> describe(t.child)+"&";
+            case 'C' -> describe(t.child)+" const";
+            case 'V' -> describe(t.child)+" volatile";
+            case 'A' -> describe(t.child)+"["+t.count+"]";
+            case 'F' -> describe(t.child)+" ("+arguments(t.args,t.varargs)+")";
+            default -> primitiveType(t.code).getName();
+        };
+    }
+    private String arguments(List<T> a,boolean var) { List<String> names=new ArrayList<>(); for(T t:a) names.add(describe(t)); if(var) names.add("..."); return String.join(", ",names); }
+    private DataType primitiveType(String k) {
+        return switch(k) {
+            case "v" -> VoidDataType.dataType; case "b" -> BooleanDataType.dataType;
+            case "c" -> CharDataType.dataType; case "Sc" -> SignedCharDataType.dataType; case "Uc" -> UnsignedCharDataType.dataType;
+            case "s","Ss" -> ShortDataType.dataType; case "Us" -> UnsignedShortDataType.dataType;
+            case "i","Si" -> IntegerDataType.dataType; case "Ui" -> UnsignedIntegerDataType.dataType;
+            case "l","Sl" -> LongDataType.dataType; case "Ul" -> UnsignedLongDataType.dataType;
+            case "x","Sx" -> LongLongDataType.dataType; case "Ux" -> UnsignedLongLongDataType.dataType;
+            case "f" -> FloatDataType.dataType; case "d" -> DoubleDataType.dataType; case "r" -> LongDoubleDataType.dataType;
+            case "w" -> WideCharDataType.dataType; default -> throw new IllegalArgumentException(k);
+        };
+    }
+    private void collect(T t) { if(t==null)return; if(t.kind=='n') classes.add(t.path); collect(t.child); for(T a:t.args) collect(a); }
+    private Namespace namespace(List<String> path) throws Exception {
+        Namespace parent=currentProgram.getGlobalNamespace();
+        for(int i=0;i<path.size();i++) { String name=safe(path.get(i)); Namespace n=st.getNamespace(name,parent); if(n==null) n=classes.contains(path.subList(0,i+1))?st.createClass(parent,name,SRC):st.createNameSpace(parent,name,SRC); parent=n; }
+        return parent;
+    }
+    private DataType named(List<String> path) {
+        StringBuilder cat=new StringBuilder("/CodeWarrior"); for(int i=0;i<path.size()-1;i++)cat.append('/').append(safe(path.get(i)));
+        CategoryPath cp=new CategoryPath(cat.toString()); String name=safe(path.get(path.size()-1)); DataType d=dtm.getDataType(cp,name);
+        if(d==null) d=dtm.addDataType(new StructureDataType(cp,name,0,dtm),DataTypeConflictHandler.KEEP_HANDLER); return d;
+    }
+    private DataType datatype(T t) {
+        return switch(t.kind) {
+            case 'n' -> named(t.path);
+            case 'P','R' -> new PointerDataType(datatype(t.child),dtm);
+            case 'C','V' -> datatype(t.child);
+            case 'A' -> { DataType d=datatype(t.child); if(d.isNotYetDefined()||d.getLength()<=0) throw new IllegalArgumentException("unknown array element layout"); yield new ArrayDataType(d,t.count,d.getLength(),dtm); }
+            case 'F' -> { String name="fn_"+Integer.toUnsignedString(t.hashCode(),16); FunctionDefinitionDataType d=new FunctionDefinitionDataType(new CategoryPath("/CodeWarrior/FunctionTypes"),name,dtm); d.setReturnType(datatype(t.child)); ParameterDefinition[] a=new ParameterDefinition[t.args.size()]; for(int i=0;i<a.length;i++)a[i]=new ParameterDefinitionImpl("arg"+i,datatype(t.args.get(i)),null); d.setArguments(a); d.setVarArgs(t.varargs); yield dtm.addDataType(d,DataTypeConflictHandler.DEFAULT_HANDLER); }
+            default -> primitiveType(t.code).clone(dtm);
+        };
+    }
+    @Override public void run() throws Exception {
+        dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
+        for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; Sig s=parse(f.getName()); if(s==null)continue; work.add(new Work(f,f.getName(),s)); if(s.member&&!s.scope.isEmpty())classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
+        int ok=0,fail=0,partial=0;
+        for(Work w:work) {
+            monitor.checkCancelled(); Function f=w.f; Sig s=w.sig; int tx=currentProgram.startTransaction("CodeWarrior symbol"); boolean commit=false;
+            try {
+                Namespace ns=namespace(s.scope); if(classes.contains(s.scope))named(s.scope);
+                if(f.getSymbol().getSource()!=SourceType.USER_DEFINED) { f.setParentNamespace(ns); f.setName(safe(s.name),SRC); }
+                String full=(s.scope.isEmpty()?"":String.join("::",s.scope)+"::")+s.name;
+                String note="CodeWarrior: "+w.original+"\n"+describe(s.ret)+" "+full+"("+arguments(s.args,s.varargs)+")"+(s.quals.contains("C")?" const":"")+(s.quals.contains("V")?" volatile":"");
+                String old=f.getComment(); if(old==null||!old.contains(note))f.setComment(old==null||old.isEmpty()?note:old+"\n\n"+note);
+                commit=true;
+            } catch(Exception e) { println(w.original+": "+e); fail++; } finally { currentProgram.endTransaction(tx,commit); }
+            if(!commit)continue;
+            if(f.getSignatureSource()==SourceType.USER_DEFINED) { partial++; continue; }
+            tx=currentProgram.startTransaction("CodeWarrior signature"); commit=false;
+            try {
+                List<Parameter> params=new ArrayList<>();
+                // Let Ghidra handle automatic this parameters if its convention supplies one.
+                boolean autoThis=false; for(Parameter p:f.getParameters())if(p.isAutoParameter()&&p.getName().equals("this"))autoThis=true;
+                if(s.member&&!s.scope.isEmpty()&&!autoThis)params.add(new ParameterImpl("this",new PointerDataType(named(s.scope),dtm),currentProgram));
+                int i=0; for(T a:s.args) { DataType d=a.kind=='A'?new PointerDataType(datatype(a.child),dtm):datatype(a); if(d.isNotYetDefined()||d.getLength()<=0)throw new IllegalArgumentException("unknown by-value layout: "+describe(a)); params.add(new ParameterImpl("arg"+i++,d,currentProgram)); }
+                f.replaceParameters(Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,true,SRC,params.toArray(new Parameter[0]));
+                f.setVarArgs(s.varargs); if(s.ret!=null) { DataType d=datatype(s.ret); if(d.isNotYetDefined())throw new IllegalArgumentException("unknown return layout"); f.setReturnType(d,SRC); }
+                commit=true; ok++;
+            } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; } finally { currentProgram.endTransaction(tx,commit); }
+        }
+        println("CodeWarrior: "+ok+" signatures applied, "+partial+" partial, "+fail+" failed; "+work.size()+" candidates");
+    }
+}
