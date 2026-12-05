@@ -45,7 +45,8 @@ public class CodeWarriorDemangle extends GhidraScript {
         List<T> args() { List<T> a=new ArrayList<>(); boolean v=false; while(peek()!='\0'&&peek()!='_') { if(peek()=='e') { take(); v=true; break; } a.add(type()); } if(a.size()==1&&a.get(0).equals(primitive("v"))) a.clear(); if(a.contains(primitive("v"))) throw new IllegalArgumentException("void argument"); variadic=v; return List.copyOf(a); }
     }
     private Sig parse(String original) {
-        for(String s:List.of(original,original.startsWith("_")?original.substring(1):original)) {
+        String clean=original.startsWith(".")?original.substring(1):original;
+        for(String s:List.of(clean,clean.startsWith("_")?clean.substring(1):clean)) {
             for(int j=s.length()-2;j>0;j--) {
                 if(!s.startsWith("__",j)) continue;
                 try {
@@ -96,7 +97,7 @@ public class CodeWarriorDemangle extends GhidraScript {
     private void collect(T t) { if(t==null)return; if(t.kind=='n') classes.add(t.path); collect(t.child); for(T a:t.args) collect(a); }
     private Namespace namespace(List<String> path) throws Exception {
         Namespace parent=currentProgram.getGlobalNamespace();
-        for(int i=0;i<path.size();i++) { String name=safe(path.get(i)); Namespace n=st.getNamespace(name,parent); if(n==null) n=classes.contains(path.subList(0,i+1))?st.createClass(parent,name,SRC):st.createNameSpace(parent,name,SRC); parent=n; }
+        for(int i=0;i<path.size();i++) { String name=safe(path.get(i)); Namespace n=st.getNamespace(name,parent); if(n==null) { n=classes.contains(path.subList(0,i+1))?st.createClass(parent,name,SourceType.USER_DEFINED):st.createNameSpace(parent,name,SourceType.USER_DEFINED); println("Scope: "+n.getName(true)); } parent=n; }
         return parent;
     }
     private DataType named(List<String> path) {
@@ -116,13 +117,17 @@ public class CodeWarriorDemangle extends GhidraScript {
     }
     @Override public void run() throws Exception {
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
-        for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; Sig s=parse(f.getName()); if(s==null)continue; work.add(new Work(f,f.getName(),s)); if(s.member&&!s.scope.isEmpty())classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
+        for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; Sig s=parse(f.getName()); if(s==null)continue; work.add(new Work(f,f.getName(),s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
+        int typeTx=currentProgram.startTransaction("CodeWarrior type inventory");
+        boolean typeCommit=false;
+        try { for(List<String> path:classes) { monitor.checkCancelled(); DataType d=named(path); println("Type: "+d.getPathName()); } typeCommit=true; } finally { currentProgram.endTransaction(typeTx,typeCommit); }
         for(Work w:work) {
             monitor.checkCancelled(); Function f=w.f; Sig s=w.sig; int tx=currentProgram.startTransaction("CodeWarrior symbol"); boolean commit=false;
             try {
                 Namespace ns=namespace(s.scope); if(classes.contains(s.scope))named(s.scope);
-                if(f.getSymbol().getSource()!=SourceType.USER_DEFINED) { f.setParentNamespace(ns); f.setName(safe(s.name),SRC); }
+                f.setParentNamespace(ns); f.setName(safe(s.name),SourceType.USER_DEFINED);
+                println(w.original+" -> "+f.getName(true));
                 String full=(s.scope.isEmpty()?"":String.join("::",s.scope)+"::")+s.name;
                 String note="CodeWarrior: "+w.original+"\n"+describe(s.ret)+" "+full+"("+arguments(s.args,s.varargs)+")"+(s.quals.contains("C")?" const":"")+(s.quals.contains("V")?" volatile":"");
                 String old=f.getComment(); if(old==null||!old.contains(note))f.setComment(old==null||old.isEmpty()?note:old+"\n\n"+note);
