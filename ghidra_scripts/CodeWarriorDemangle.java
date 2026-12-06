@@ -79,7 +79,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                     if(p.peek()=='_') { p.take(); ret=p.type(); }
                     if(p.peek()!='\0') continue;
                     boolean member=!q.isEmpty();
-                    if((name.equals("__ct")||name.equals("__dt"))&&!scope.isEmpty()) { name=(name.equals("__dt")?"~":"")+classBase(scope.get(scope.size()-1)); member=true; if(!name.startsWith("~")) ret=new T('P',null,List.of(),new T('n',null,scope,null,0,List.of(),false),0,List.of(),false); }
+                    if((name.equals("__ct")||name.equals("__dt"))&&!scope.isEmpty()) { name=(name.equals("__dt")?"~":"")+classBase(scope.get(scope.size()-1)); member=true; ret=new T('P',null,List.of(),new T('n',null,scope,null,0,List.of(),false),0,List.of(),false); }
                     else if(name.startsWith("__op")) { Parser conv=new Parser(name.substring(4)); ret=conv.type(); if(conv.peek()!='\0') continue; name="operator "+describe(ret); member=true; }
                     else if(name.startsWith("__")&&OPS.containsKey(name.substring(2).split("<",2)[0])) name="operator "+OPS.get(name.substring(2).split("<",2)[0])+(name.contains("<")?name.substring(name.indexOf('<')):"");
                     return new Sig(name,scope,q,a,ret,var,member);
@@ -237,7 +237,7 @@ public class CodeWarriorDemangle extends GhidraScript {
         }
     }
     @Override public void run() throws Exception {
-        println("V4.9: modifying program "+currentProgram.getName());
+        println("V4.10-alt: modifying program (V4.9 + destructor ABI fix) "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
@@ -291,6 +291,12 @@ public class CodeWarriorDemangle extends GhidraScript {
                     String n=oldIndex<oldParams.length && !oldParams[oldIndex].isAutoParameter() && oldParams[oldIndex].getSource()!=SourceType.DEFAULT ? oldParams[oldIndex].getName():null;
                     params.add(new ParameterImpl(n,d,currentProgram)); oldIndex+=Math.max(1,(d.getLength()+3)/4);
                 }
+                // CodeWarrior PPC destructor ABI: the deletion flag is not mangled.
+                // Keep the decoded source argument list unchanged for the comment.
+                if(member && s.name.startsWith("~") && s.args.isEmpty()) {
+                    String n=oldIndex<oldParams.length && !oldParams[oldIndex].isAutoParameter() && oldParams[oldIndex].getSource()!=SourceType.DEFAULT ? oldParams[oldIndex].getName():null;
+                    params.add(new ParameterImpl(n,ShortDataType.dataType.clone(dtm),currentProgram));
+                }
                 if(unresolved) {
                     // Do not overwrite the first explicit argument when membership is inferred.
                     throw new IllegalArgumentException("unresolved aggregate; existing storage retained");
@@ -323,6 +329,16 @@ public class CodeWarriorDemangle extends GhidraScript {
                     Parameter actualParam=actualParams.get(k);
                     if (!actualParam.getFormalDataType().isEquivalent(params.get(k).getFormalDataType())) throw new IllegalStateException("parameter type mismatch at explicit index "+k);
                     if (actualParam.getVariableStorage().isUnassignedStorage()) throw new IllegalStateException("unassigned storage at explicit index "+k);
+                }
+                if(member && s.name.startsWith("~") && s.args.isEmpty()) {
+                    Parameter flag=actualParams.get(0);
+                    var r4=currentProgram.getRegister("r4");
+                    boolean inR4=false;
+                    for(Varnode v:flag.getVariableStorage().getVarnodes()) {
+                        if(r4!=null && v.isRegister() && v.getAddress().getAddressSpace().equals(r4.getAddress().getAddressSpace()) && v.getOffset()>=r4.getAddress().getOffset() && v.getOffset()+v.getSize()<=r4.getAddress().getOffset()+r4.getMinimumByteSize()) inR4=true;
+                    }
+                    if(!inR4) throw new IllegalStateException("destructor deletion flag not in r4: "+flag.getVariableStorage());
+                    println("Verified destructor deletion flag at "+f.getEntryPoint()+": "+flag.getVariableStorage());
                 }
                 // Verify integer-only aggregate signatures occupy consecutive GPR slots.
                 boolean checkGprs=!resultBuffer && !s.varargs && (s.ret==null || s.ret.kind!='n');
