@@ -236,8 +236,75 @@ public class CodeWarriorDemangle extends GhidraScript {
             }
         }
     }
+    // Prove identity through value-preserving SSA operations only.
+    private boolean isSelfValue(Varnode v, Varnode self, Set<Varnode> active) {
+        if(v==null || v.getSize()!=self.getSize()) return false;
+        if(v.equals(self)) return true;
+        if(!active.add(v)) return false;
+        try {
+            PcodeOp op=v.getDef();
+            if(op==null) return false;
+            switch(op.getOpcode()) {
+                case PcodeOp.COPY: case PcodeOp.CAST:
+                    return isSelfValue(op.getInput(0),self,active);
+                case PcodeOp.MULTIEQUAL:
+                    if(op.getNumInputs()==0) return false;
+                    for(int i=0;i<op.getNumInputs();i++)
+                        if(!isSelfValue(op.getInput(i),self,active)) return false;
+                    return true;
+                default: return false;
+            }
+        } finally { active.remove(v); }
+    }
+    private void recoverSelfReturns(List<Work> work) throws Exception {
+        DecompInterface dec=new DecompInterface();
+        try {
+            if(!dec.openProgram(currentProgram)) return;
+            for(Work w:work) {
+                monitor.checkCancelled();
+                Function f=w.f;
+                if(w.sig.ret!=null || !"__thiscall".equals(f.getCallingConventionName())) continue;
+                Parameter self=null;
+                for(Parameter p:f.getParameters())
+                    if(p.isAutoParameter() && "this".equals(p.getName())) self=p;
+                if(self==null || !(self.getDataType() instanceof Pointer)) continue;
+                // Do not reinterpret void functions or explicit user-defined returns.
+                if(f.getReturnType() instanceof VoidDataType || f.getSignatureSource()==SourceType.USER_DEFINED) continue;
+                try {
+                    dec.flushCache();
+                    DecompileResults result=dec.decompileFunction(f,30,monitor);
+                    if(!result.decompileCompleted() || result.getHighFunction()==null) continue;
+                    HighFunction high=result.getHighFunction();
+                    Varnode input=null;
+                    Iterator<PcodeOpAST> ops=high.getPcodeOps();
+                    List<Varnode> returns=new ArrayList<>();
+                    Varnode[] storage=self.getVariableStorage().getVarnodes();
+                    if(storage.length!=1) continue;
+                    boolean valid=true;
+                    while(ops.hasNext()) {
+                        PcodeOp op=ops.next();
+                        for(int i=0;i<op.getNumInputs();i++) {
+                            Varnode v=op.getInput(i);
+                            if(v.isInput() && v.getAddress().equals(storage[0].getAddress()) && v.getSize()==storage[0].getSize()) input=v;
+                        }
+                        if(op.getOpcode()==PcodeOp.RETURN) {
+                            if(op.getNumInputs()!=2) { valid=false; break; }
+                            returns.add(op.getInput(1));
+                        }
+                    }
+                    if(!valid || input==null || returns.isEmpty()) continue;
+                    for(Varnode v:returns) if(!isSelfValue(v,input,new HashSet<>())) { valid=false; break; }
+                    if(!valid) continue;
+                    f.setReturnType(self.getDataType(),SRC);
+                    if(f.getReturnType().isEquivalent(self.getDataType()))
+                        println("Verified self-return at "+f.getEntryPoint()+": "+f.getReturnType().getName());
+                    else println("Self-return type readback mismatch at "+f.getEntryPoint());
+                } catch(Exception e) { monitor.checkCancelled(); println("Self-return recovery failed at "+f.getEntryPoint()+": "+e); }
+            }
+        } finally { dec.dispose(); }
+    }
     @Override public void run() throws Exception {
-        println("V4.10-alt: modifying program (V4.9 + destructor ABI fix) "+currentProgram.getName());
+        println("V4.11: modifying program (destructor ABI + self-return inference) "+currentProgram.getName());
         dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
@@ -369,6 +436,7 @@ public class CodeWarriorDemangle extends GhidraScript {
                 commit=true; ok++;
             } catch(Exception e) { println(w.original+" (signature skipped): "+e); partial++; }
         }
+        recoverSelfReturns(work);
         int verified=0; for(Work w:work) { Function f=currentProgram.getFunctionManager().getFunctionAt(w.f.getEntryPoint()); if(f!=null && f.getName().equals(safe(w.sig.name)) && f.getParentNamespace().equals(namespace(w.sig.scope))) verified++; }
         println("Final database readback: "+verified+" / "+work.size()+" function names and scopes match");
         println("CodeWarrior: "+ok+" signatures applied, "+partial+" partial, "+fail+" failed; "+work.size()+" candidates");
