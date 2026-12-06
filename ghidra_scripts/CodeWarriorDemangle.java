@@ -2,6 +2,7 @@
 //@category C++
 
 import ghidra.app.script.GhidraScript;
+import ghidra.app.services.DataTypeManagerService;
 import ghidra.program.model.data.*;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.symbol.*;
@@ -133,10 +134,71 @@ public class CodeWarriorDemangle extends GhidraScript {
         for(int i=0;i<path.size();i++) { String name=safe(path.get(i)); Namespace n=st.getNamespace(name,parent); if(n==null) { n=classes.contains(path.subList(0,i+1))?st.createClass(parent,name,SourceType.USER_DEFINED):st.createNameSpace(parent,name,SourceType.USER_DEFINED); println("Scope: "+n.getName(true)); } parent=n; }
         return parent;
     }
+    private final Map<List<String>, DataType> resolvedTypes = new HashMap<>();
+    private final Map<String, List<DataType>> typeIndex = new HashMap<>();
+    private static String typeKey(String name) { return safe(name); }
+    private void indexTypes(DataTypeManager manager) {
+        Iterator<DataType> it=manager.getAllDataTypes();
+        while(it.hasNext()) {
+            DataType d=it.next();
+            if(d instanceof Pointer || d instanceof Array || d instanceof FunctionDefinition) continue;
+            typeIndex.computeIfAbsent(typeKey(d.getName()), k->new ArrayList<>()).add(d);
+        }
+    }
+    private boolean generatedPlaceholder(DataType d) {
+        return d instanceof Structure stype && provisional(stype) &&
+            (d.getCategoryPath().getPath().equals("/CodeWarrior") ||
+             d.getCategoryPath().getPath().startsWith("/CodeWarrior/"));
+    }
+    private List<DataType> matches(List<String> path, boolean local, boolean placeholders) {
+        String leaf=typeKey(path.get(path.size()-1));
+        String qualified=typeKey(String.join("::",path));
+        Set<DataType> found=new LinkedHashSet<>();
+        for(String key:new LinkedHashSet<>(List.of(leaf,qualified))) {
+            for(DataType d:typeIndex.getOrDefault(key,List.of())) {
+                if((d.getDataTypeManager()==dtm)!=local || generatedPlaceholder(d)!=placeholders) continue;
+                if(path.size()>1 && !typeKey(d.getName()).equals(qualified)) {
+                    String scope="/"+String.join("/",path.subList(0,path.size()-1).stream().map(CodeWarriorDemangle::typeKey).toList());
+                    String category=typeKey(d.getCategoryPath().getPath());
+                    if(!category.endsWith(scope)) continue;
+                }
+                found.add(d);
+            }
+        }
+        return new ArrayList<>(found);
+    }
+    private DataType uniqueMatch(List<DataType> candidates, List<String> path) {
+        if(candidates.isEmpty()) return null;
+        DataType first=candidates.get(0);
+        for(DataType d:candidates) {
+            if(!first.isEquivalent(d)) {
+                throw new IllegalArgumentException("Ambiguous datatype "+String.join("::",path)+": "+
+                    candidates.stream().map(x->x.getDataTypeManager().getName()+":"+x.getPathName()).toList());
+            }
+        }
+        return first;
+    }
     private DataType named(List<String> path) {
-        StringBuilder cat=new StringBuilder("/CodeWarrior"); for(int i=0;i<path.size()-1;i++)cat.append('/').append(safe(path.get(i)));
-        CategoryPath cp=new CategoryPath(cat.toString()); String name=safe(path.get(path.size()-1)); DataType d=dtm.getDataType(cp,name);
-        if(d==null) d=dtm.addDataType(new StructureDataType(cp,name,0,dtm),DataTypeConflictHandler.KEEP_HANDLER); return d;
+        DataType cached=resolvedTypes.get(path); if(cached!=null) return cached;
+        DataType d=uniqueMatch(matches(path,true,false),path);
+        if(d==null) d=uniqueMatch(matches(path,false,false),path);
+        if(d!=null) {
+            if(d.getDataTypeManager()!=dtm) {
+                println("Importing datatype: "+d.getDataTypeManager().getName()+":"+d.getPathName());
+                d=dtm.resolve(d,DataTypeConflictHandler.DEFAULT_HANDLER);
+            }
+        } else {
+            d=uniqueMatch(matches(path,true,true),path);
+            if(d==null) {
+                StringBuilder cat=new StringBuilder("/CodeWarrior");
+                for(int i=0;i<path.size()-1;i++) cat.append('/').append(safe(path.get(i)));
+                CategoryPath cp=new CategoryPath(cat.toString()); String name=safe(path.get(path.size()-1));
+                d=dtm.getDataType(cp,name);
+                if(d==null) d=dtm.addDataType(new StructureDataType(cp,name,0,dtm),DataTypeConflictHandler.KEEP_HANDLER);
+            }
+        }
+        resolvedTypes.put(List.copyOf(path),d);
+        return d;
     }
     private DataType datatype(T t) {
         return switch(t.kind) {
@@ -304,13 +366,19 @@ public class CodeWarriorDemangle extends GhidraScript {
         } finally { dec.dispose(); }
     }
     @Override public void run() throws Exception {
-        println("V4.11: modifying program (destructor ABI + self-return inference) "+currentProgram.getName());
-        dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); List<Work> work=new ArrayList<>();
+        println("V4.12: modifying program (GDT datatype reuse) "+currentProgram.getName());
+        dtm=currentProgram.getDataTypeManager(); st=currentProgram.getSymbolTable(); classes.clear(); resolvedTypes.clear(); typeIndex.clear();
+        indexTypes(dtm);
+        DataTypeManagerService service=state.getTool()==null?null:state.getTool().getService(DataTypeManagerService.class);
+        if(service!=null) {
+            for(DataTypeManager manager:service.getDataTypeManagers()) if(manager!=dtm) indexTypes(manager);
+        } else println("Datatype archive service unavailable; searching program types only");
+        List<Work> work=new ArrayList<>();
         for(Function f:currentProgram.getFunctionManager().getFunctions(true)) { monitor.checkCancelled(); if(f.isThunk())continue; String raw=original(f); Sig s=parse(raw); if(s==null)continue; work.add(new Work(f,raw,s)); if(!s.scope.isEmpty() && (s.member || !s.scope.get(s.scope.size()-1).equals("std") && s.scope.get(s.scope.size()-1).matches("[TCS][A-Z].*")))classes.add(s.scope); for(T a:s.args)collect(a); collect(s.ret); }
         int ok=0,fail=0,partial=0;
         
         
-        for(List<String> path:classes) { monitor.checkCancelled(); DataType d=named(path); if(dtm.getDataType(d.getCategoryPath(),d.getName())==null) throw new IllegalStateException("Type missing: "+d.getPathName()); println("Verified type: "+d.getPathName()); }
+        for(List<String> path:classes) { monitor.checkCancelled(); try { DataType d=named(path); if(dtm.getDataType(d.getCategoryPath(),d.getName())==null) throw new IllegalStateException("Type missing: "+d.getPathName()); println("Verified type: "+d.getPathName()); } catch(IllegalArgumentException e) { println(e.getMessage()); } }
         try { recoverAggregates(work); } catch(ghidra.util.exception.CancelledException e) { throw e; } catch(Exception e) { println("Aggregate analysis incomplete; continuing with existing types: "+e); }
         for(Work w:work) {
             monitor.checkCancelled(); Function f=w.f; Sig s=w.sig; boolean commit=false;
