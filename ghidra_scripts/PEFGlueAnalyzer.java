@@ -1,5 +1,5 @@
 // Recognize classic Mac PowerPC transition-vector pointer glue.
-// @category PowerPC.PEF
+// @category PowerPC
 import java.util.*;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.database.SpecExtension;

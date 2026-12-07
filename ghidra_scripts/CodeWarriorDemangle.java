@@ -1,5 +1,5 @@
 // Recover Metrowerks CodeWarrior C++ symbols and signatures.
-//@category C++
+//@category Demangler
 
 import ghidra.app.script.GhidraScript;
 import ghidra.app.services.DataTypeManagerService;
